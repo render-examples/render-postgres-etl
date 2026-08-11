@@ -1,8 +1,5 @@
 # Incremental API to Postgres Sync
 
-> [!IMPORTANT]
-> **[Render Workflows](https://render.com/docs/workflows) is in public beta.**
-
 A production-ready example for syncing a paginated API to Render Postgres on a
 schedule.
 
