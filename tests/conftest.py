@@ -14,6 +14,7 @@ Two kinds of test live here:
   They are the only place the actual SQL — the guarded upsert especially — is
   executed rather than inspected, so run them before trusting a change to it.
 """
+
 from __future__ import annotations
 
 import copy
@@ -30,7 +31,15 @@ from tasks.state import SLICE_COMPLETE, SLICE_PENDING, SliceState  # noqa: E402
 
 # Cleared before every test so one test's FAKE_FAIL_ON_PAGE (etc.) cannot leak
 # into the next, and so a developer shell's own settings never change a result.
-_MANAGED_PREFIXES = ("SYNC_", "FAKE_", "STRIPE_", "WORKFLOW_", "POLL_", "MAX_WAIT_", "DATABASE_URL")
+_MANAGED_PREFIXES = (
+    "SYNC_",
+    "FAKE_",
+    "STRIPE_",
+    "WORKFLOW_",
+    "POLL_",
+    "MAX_WAIT_",
+    "DATABASE_URL",
+)
 
 
 @pytest.fixture(autouse=True)
@@ -50,7 +59,9 @@ class InMemorySliceStore:
     overwrites rather than duplicates.
     """
 
-    def __init__(self, states: dict[int, SliceState], *, primary_key: tuple[str, ...] = ("id",)):
+    def __init__(
+        self, states: dict[int, SliceState], *, primary_key: tuple[str, ...] = ("id",)
+    ):
         self.states = states
         self.primary_key = primary_key
         self.staged: dict[tuple, dict] = {}
@@ -66,17 +77,32 @@ class InMemorySliceStore:
         self.states[slice_index].attempts += 1
         return self.states[slice_index].attempts
 
-    def stage_page(self, run_id, slice_index, *, rows, cursor, pages_fetched, rows_staged) -> None:
+    def stage_page(
+        self,
+        run_id,
+        slice_index,
+        *,
+        rows,
+        cursor,
+        pages_fetched,
+        rows_staged,
+        complete,
+    ) -> None:
         for row in rows:
-            self.staged[(run_id, tuple(row[key] for key in self.primary_key))] = copy.deepcopy(row)
+            key = (run_id, tuple(row[column] for column in self.primary_key))
+            current = self.staged.get(key)
+            if (
+                current is None
+                or current["source_updated_at"] < row["source_updated_at"]
+            ):
+                self.staged[key] = copy.deepcopy(row)
         state = self.states[slice_index]
         state.cursor = cursor
         state.pages_fetched = pages_fetched
         state.rows_staged = rows_staged
+        if complete:
+            state.status = SLICE_COMPLETE
         self.commits += 1
-
-    def mark_complete(self, run_id: str, slice_index: int) -> None:
-        self.states[slice_index].status = SLICE_COMPLETE
 
 
 class RecordingConnector:
@@ -145,7 +171,9 @@ def pg(monkeypatch):
     migrate(CONNECTOR)
     with transaction() as cur:
         cur.execute(
-            sql.SQL("truncate {}, {}, sync_slice, sync_run, sync_state").format(
+            sql.SQL(
+                "truncate {}, {}, sync_lease, sync_slice, sync_run, sync_state"
+            ).format(
                 sql.Identifier(CONNECTOR.target_table),
                 sql.Identifier(staging_table(CONNECTOR)),
             )

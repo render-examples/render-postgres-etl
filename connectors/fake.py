@@ -14,24 +14,50 @@ Unix epoch, with every field derived from the grid index. The grid is absolute
 rather than relative to "now", which is what makes a re-run of the same window
 produce byte-identical rows — the property tests/test_upsert.py relies on.
 """
+
 from __future__ import annotations
 
 import os
 from datetime import UTC, datetime
 
-from connectors.base import Column, Connector, Page, Window, even_windows, page_size, to_utc
+from connectors.base import (
+    Column,
+    Connector,
+    Page,
+    Window,
+    even_windows,
+    page_size,
+    to_utc,
+)
 
 _EPOCH = datetime(1970, 1, 1, tzinfo=UTC)
 _STATUSES = ("succeeded", "pending", "failed")
 
 
 def interval_seconds() -> int:
-    return int(os.getenv("FAKE_INTERVAL_SECONDS", "15"))
+    raw = os.getenv("FAKE_INTERVAL_SECONDS", "15")
+    try:
+        value = int(raw)
+    except ValueError as exc:
+        raise ValueError(
+            f"FAKE_INTERVAL_SECONDS must be an integer, got {raw!r}"
+        ) from exc
+    if value < 1:
+        raise ValueError(f"FAKE_INTERVAL_SECONDS must be at least 1, got {value}")
+    return value
 
 
 def fail_on_page() -> int | None:
     raw = os.getenv("FAKE_FAIL_ON_PAGE")
-    return int(raw) if raw else None
+    if not raw:
+        return None
+    try:
+        value = int(raw)
+    except ValueError as exc:
+        raise ValueError(f"FAKE_FAIL_ON_PAGE must be an integer, got {raw!r}") from exc
+    if value < 1:
+        raise ValueError(f"FAKE_FAIL_ON_PAGE must be at least 1, got {value}")
+    return value
 
 
 def fail_on_slice() -> str:
@@ -51,8 +77,14 @@ class InjectedFailure(RuntimeError):
 
 def _grid_index(moment: datetime, interval: int) -> int:
     """The first grid index at or after `moment`."""
-    seconds = (to_utc(moment) - _EPOCH).total_seconds()
-    return -(-int(seconds) // interval) if seconds > 0 else 0
+    delta = to_utc(moment) - _EPOCH
+    microseconds = (
+        delta.days * 86_400 + delta.seconds
+    ) * 1_000_000 + delta.microseconds
+    if microseconds <= 0:
+        return 0
+    interval_microseconds = interval * 1_000_000
+    return -(-microseconds // interval_microseconds)
 
 
 def _record(index: int, interval: int) -> dict:
@@ -68,7 +100,10 @@ def _record(index: int, interval: int) -> dict:
 class FakeConnector:
     name = "fake"
     stream = "charges"
-    target_table = "charges"
+    # Keep demo rows physically separate from a real connector's destination.
+    # A reader can run the credential-free tour, switch to Stripe, and never
+    # mix synthetic `chg_*` records into production-shaped `charges`.
+    target_table = "fake_charges"
     primary_key = ("id",)
     columns = (
         Column("id", "text"),
@@ -79,9 +114,9 @@ class FakeConnector:
     )
 
     def plan_windows(self, since: datetime, until: datetime) -> list[Window]:
-        from tasks.state import slice_count
+        from config import sync_config
 
-        return even_windows(since, until, slice_count())
+        return even_windows(since, until, sync_config().slice_count)
 
     def fetch_page(self, window: Window, cursor: str | None) -> Page:
         interval = interval_seconds()

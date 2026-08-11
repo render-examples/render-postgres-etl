@@ -5,6 +5,7 @@ test: run a slice until an injected failure, run it again the way Render's retry
 engine would, and assert that the second attempt starts at the page that failed
 and that the end state matches an uninterrupted run exactly.
 """
+
 from __future__ import annotations
 
 from datetime import UTC, datetime
@@ -114,6 +115,30 @@ def test_completed_slice_is_not_refetched():
     result = run_slice(connector, store, RUN_ID, 0)
 
     assert result["skipped"] is True
+    assert connector.requested_pages == []
+
+
+def test_lost_response_after_final_page_does_not_restart_the_slice():
+    """Final rows and terminal status are one durable commit."""
+
+    class LoseFinalResponse(InMemorySliceStore):
+        lost = False
+
+        def stage_page(self, *args, complete, **kwargs):
+            super().stage_page(*args, complete=complete, **kwargs)
+            if complete and not self.lost:
+                self.lost = True
+                raise ConnectionError("task response was lost after commit")
+
+    store = LoseFinalResponse({0: pending_slice(RUN_ID, 0, WINDOW_START, WINDOW_END)})
+    with pytest.raises(ConnectionError, match="lost after commit"):
+        run_slice(CONNECTOR, store, RUN_ID, 0)
+
+    assert store.states[0].status == SLICE_COMPLETE
+    connector = RecordingConnector(CONNECTOR)
+    retried = run_slice(connector, store, RUN_ID, 0)
+
+    assert retried["skipped"] is True
     assert connector.requested_pages == []
 
 

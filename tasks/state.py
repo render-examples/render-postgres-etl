@@ -4,19 +4,20 @@ The checkpoint that matters is `sync_slice.cursor`. It is written in the same
 transaction as the rows for the page it describes, which is the whole reason a
 crash on page 47 costs page 47 and nothing else.
 """
+
 from __future__ import annotations
 
 import logging
-import os
 import uuid
 from dataclasses import dataclass
 from datetime import UTC, datetime, timedelta
 
 from psycopg import sql
 
+from config import sync_config
 from connectors.base import Connector, relative_or_iso, staging_table, to_utc
 from db import log_event, transaction
-from tasks.load import stage_page_sql
+from tasks.sql import stage_page_sql
 
 RUN_RUNNING = "running"
 RUN_LOADED = "loaded"
@@ -27,22 +28,23 @@ SLICE_PENDING = "pending"
 SLICE_COMPLETE = "complete"
 
 
-def slice_count() -> int:
-    """Fan-out width.
-
-    Kept modest by default: a workspace has a maximum number of concurrent task
-    runs, and one sync should not starve everything else in it.
-    """
-    return int(os.getenv("SYNC_SLICE_COUNT", "8"))
+class ConcurrentRunError(RuntimeError):
+    """Raised when a connector/stream already has a live owner."""
 
 
 def overlap_seconds() -> int:
-    return int(os.getenv("SYNC_OVERLAP_SECONDS", "300"))
+    return sync_config().overlap_seconds
 
 
 def initial_watermark(*, now: datetime | None = None) -> datetime:
     now = to_utc(now or datetime.now(UTC))
-    return relative_or_iso(os.getenv("SYNC_INITIAL_WATERMARK", "7d"), now=now)
+    watermark = relative_or_iso(sync_config().initial_watermark, now=now)
+    if watermark > now:
+        raise ValueError(
+            f"SYNC_INITIAL_WATERMARK resolves to {watermark.isoformat()}, "
+            f"which is after the run time {now.isoformat()}"
+        )
+    return watermark
 
 
 def next_watermark(window_end: datetime, *, overlap: int | None = None) -> datetime:
@@ -56,6 +58,8 @@ def next_watermark(window_end: datetime, *, overlap: int | None = None) -> datet
     in tasks/load.py already makes free.
     """
     overlap = overlap_seconds() if overlap is None else overlap
+    if overlap < 0:
+        raise ValueError(f"overlap must be non-negative, got {overlap}")
     return to_utc(window_end) - timedelta(seconds=overlap)
 
 
@@ -70,6 +74,25 @@ class SliceState:
     rows_staged: int
     attempts: int
     status: str
+
+
+def renew_lease(cur, run_id: str) -> None:
+    """Extend the lease only when this run still owns it."""
+    cur.execute(
+        """
+        update sync_lease
+           set expires_at = now() + (%s * interval '1 second'),
+               updated_at = now()
+         where run_id = %s
+        returning run_id
+        """,
+        (sync_config().lease_seconds, run_id),
+    )
+    if cur.fetchone() is None:
+        raise ConcurrentRunError(
+            f"run {run_id!r} no longer owns its connector/stream lease; "
+            "refusing to write more staged data"
+        )
 
 
 class SliceStore:
@@ -104,6 +127,7 @@ class SliceStore:
         """Record that another try is starting, and return which one it is."""
         with self.conn.transaction():
             with self.conn.cursor() as cur:
+                renew_lease(cur, run_id)
                 cur.execute(
                     """
                     update sync_slice
@@ -124,6 +148,7 @@ class SliceStore:
         cursor: str | None,
         pages_fetched: int,
         rows_staged: int,
+        complete: bool,
     ) -> None:
         """Persist one page's rows and its checkpoint atomically.
 
@@ -139,29 +164,30 @@ class SliceStore:
                         stage_page_sql(self.connector),
                         [self._staged_values(run_id, row) for row in rows],
                     )
+                renew_lease(cur, run_id)
                 cur.execute(
                     """
                     update sync_slice
-                       set cursor = %s, pages_fetched = %s, rows_staged = %s, updated_at = now()
+                       set cursor = %s,
+                           pages_fetched = %s,
+                           rows_staged = %s,
+                           status = case when %s then %s else status end,
+                           updated_at = now()
                      where run_id = %s and slice_index = %s
                     """,
-                    (cursor, pages_fetched, rows_staged, run_id, slice_index),
+                    (
+                        cursor,
+                        pages_fetched,
+                        rows_staged,
+                        complete,
+                        SLICE_COMPLETE,
+                        run_id,
+                        slice_index,
+                    ),
                 )
 
     def _staged_values(self, run_id: str, row: dict) -> tuple:
         return (run_id, *(row[column.name] for column in self.connector.columns))
-
-    def mark_complete(self, run_id: str, slice_index: int) -> None:
-        with self.conn.transaction():
-            with self.conn.cursor() as cur:
-                cur.execute(
-                    """
-                    update sync_slice
-                       set status = %s, updated_at = now()
-                     where run_id = %s and slice_index = %s
-                    """,
-                    (SLICE_COMPLETE, run_id, slice_index),
-                )
 
 
 def read_watermark(connector: Connector) -> datetime | None:
@@ -174,89 +200,225 @@ def read_watermark(connector: Connector) -> datetime | None:
     return row["watermark"] if row else None
 
 
-def abandon_stale_runs(connector: Connector, *, keep_run_id: str) -> int:
-    """Drop staged rows belonging to earlier runs that never committed.
+def new_run_id(prefix: str = "run") -> str:
+    return f"{prefix}_{uuid.uuid4().hex[:16]}"
 
-    Staging is keyed by `run_id` and `load_batch` only ever reads its own run's
-    rows, so a run that failed permanently leaves its partial rows behind where
-    nothing will collect them. Left alone they accumulate forever.
 
-    Safe because the cron trigger stays alive for the whole run, and Render will
-    not start a second instance of a cron job while the first is still going —
-    so any earlier non-committed run is definitionally finished, not racing this
-    one. A run that got as far as `loaded` has already cleared its own staging;
-    its window simply gets re-covered because the watermark never moved.
+def _acquire_lease(cur, connector: Connector, run_id: str) -> None:
+    """Atomically claim the one active slot for this connector and stream.
+
+    Cron serialization only covers cron instances; Dashboard/API starts and
+    backfills can still overlap. The database lease is therefore the actual
+    correctness boundary. Its expiry is longer than every task timeout, so an
+    expired owner cannot still be writing.
     """
-    with transaction() as cur:
-        cur.execute(
-            sql.SQL(
-                """
-                delete from {staging}
-                 where run_id in (
-                       select run_id from sync_run
-                        where connector = %s and stream = %s
-                          and status <> %s and run_id <> %s
-                 )
-                """
-            ).format(staging=sql.Identifier(staging_table(connector))),
-            (connector.name, connector.stream, RUN_COMMITTED, keep_run_id),
-        )
-        orphaned = cur.rowcount
-        cur.execute(
-            """
-            update sync_run set status = %s, updated_at = now()
-             where connector = %s and stream = %s and status = %s and run_id <> %s
-            """,
-            (RUN_FAILED, connector.name, connector.stream, RUN_RUNNING, keep_run_id),
-        )
+    cur.execute(
+        """
+        insert into sync_lease (connector, stream, run_id, expires_at, updated_at)
+        values (%s, %s, %s, now() + (%s * interval '1 second'), now())
+        on conflict (connector, stream) do update
+           set run_id = excluded.run_id,
+               expires_at = excluded.expires_at,
+               updated_at = now()
+         where sync_lease.run_id = excluded.run_id
+            or sync_lease.expires_at <= now()
+        returning run_id
+        """,
+        (
+            connector.name,
+            connector.stream,
+            run_id,
+            sync_config().lease_seconds,
+        ),
+    )
+    if cur.fetchone() is not None:
+        return
 
-    if orphaned:
-        log_event(
-            logging.WARNING,
-            "abandoned_stale_staging_rows",
-            connector=connector.name,
-            stream=connector.stream,
-            rows_deleted=orphaned,
-        )
+    cur.execute(
+        "select run_id, expires_at from sync_lease where connector = %s and stream = %s",
+        (connector.name, connector.stream),
+    )
+    owner = cur.fetchone()
+    raise ConcurrentRunError(
+        f"{connector.name}/{connector.stream} is already owned by run "
+        f"{owner['run_id']!r} until {owner['expires_at'].isoformat()}"
+    )
+
+
+def _cleanup_abandoned_runs(cur, connector: Connector, *, keep_run_id: str) -> int:
+    """Clean only after the caller has acquired the connector/stream lease."""
+    cur.execute(
+        sql.SQL(
+            """
+            delete from {staging}
+             where run_id in (
+                   select run_id
+                     from sync_run
+                    where connector = %s
+                      and stream = %s
+                      and status <> %s
+                      and run_id <> %s
+             )
+            """
+        ).format(staging=sql.Identifier(staging_table(connector))),
+        (connector.name, connector.stream, RUN_COMMITTED, keep_run_id),
+    )
+    orphaned = cur.rowcount
+    cur.execute(
+        """
+        update sync_run
+           set status = %s, updated_at = now()
+         where connector = %s
+           and stream = %s
+           and status in (%s, %s)
+           and run_id <> %s
+        """,
+        (
+            RUN_FAILED,
+            connector.name,
+            connector.stream,
+            RUN_RUNNING,
+            RUN_LOADED,
+            keep_run_id,
+        ),
+    )
     return orphaned
 
 
-def open_run(connector: Connector, *, now: datetime | None = None, run_id: str | None = None) -> dict:
-    """Claim a run row, compute `[since, until)`, and lay down its slice rows.
-
-    `since` is the stored watermark, or `SYNC_INITIAL_WATERMARK` on a cold start.
-    The slice rows are written here, before any fetching, so that every slice has
-    a checkpoint row to resume against even if it crashes on its very first page.
-    """
-    now = to_utc(now or datetime.now(UTC))
-    run_id = run_id or f"run_{uuid.uuid4().hex[:16]}"
-
-    stored = read_watermark(connector)
-    since = stored if stored is not None else initial_watermark(now=now)
-    until = now
-
-    windows = connector.plan_windows(since, until)
-
+def _claim_window_run(
+    connector: Connector,
+    *,
+    run_id: str,
+    kind: str,
+    since: datetime,
+    until: datetime,
+    windows,
+) -> dict:
+    """Create or idempotently reopen a run and claim its lease."""
     with transaction() as cur:
         cur.execute(
             """
-            insert into sync_run (run_id, connector, stream, window_start, window_end, status)
-            values (%s, %s, %s, %s, %s, %s)
-            on conflict (run_id) do nothing
+            select run_id, connector, stream, kind, window_start, window_end, status
+              from sync_run
+             where run_id = %s
+             for update
             """,
-            (run_id, connector.name, connector.stream, since, until, RUN_RUNNING),
+            (run_id,),
         )
-        for window in windows:
+        existing = cur.fetchone()
+        if existing:
+            identity = (existing["connector"], existing["stream"], existing["kind"])
+            expected = (connector.name, connector.stream, kind)
+            if identity != expected:
+                raise RuntimeError(
+                    f"run {run_id!r} belongs to {identity}, not requested {expected}"
+                )
+            since = existing["window_start"]
+            until = existing["window_end"]
+            if existing["status"] == RUN_COMMITTED:
+                cur.execute(
+                    "select slice_index from sync_slice where run_id = %s order by slice_index",
+                    (run_id,),
+                )
+                return {
+                    "run_id": run_id,
+                    "connector": connector.name,
+                    "stream": connector.stream,
+                    "kind": kind,
+                    "window_start": since.isoformat(),
+                    "window_end": until.isoformat(),
+                    "slice_indexes": [row["slice_index"] for row in cur.fetchall()],
+                    "status": RUN_COMMITTED,
+                    "orphaned_rows_cleared": 0,
+                }
+            if existing["status"] != RUN_RUNNING:
+                raise RuntimeError(
+                    f"cannot reopen run {run_id!r} from status {existing['status']!r}"
+                )
+        else:
             cur.execute(
                 """
-                insert into sync_slice (run_id, slice_index, window_start, window_end)
-                values (%s, %s, %s, %s)
-                on conflict (run_id, slice_index) do nothing
+                insert into sync_run (
+                    run_id, connector, stream, kind, window_start, window_end, status
+                )
+                values (%s, %s, %s, %s, %s, %s, %s)
                 """,
-                (run_id, window.index, window.start, window.end),
+                (
+                    run_id,
+                    connector.name,
+                    connector.stream,
+                    kind,
+                    since,
+                    until,
+                    RUN_RUNNING,
+                ),
             )
 
-    orphaned = abandon_stale_runs(connector, keep_run_id=run_id)
+        _acquire_lease(cur, connector, run_id)
+        orphaned = _cleanup_abandoned_runs(cur, connector, keep_run_id=run_id)
+
+        if not existing:
+            for window in windows:
+                cur.execute(
+                    """
+                    insert into sync_slice (
+                        run_id, slice_index, window_start, window_end
+                    )
+                    values (%s, %s, %s, %s)
+                    """,
+                    (run_id, window.index, window.start, window.end),
+                )
+
+        cur.execute(
+            "select slice_index from sync_slice where run_id = %s order by slice_index",
+            (run_id,),
+        )
+        slice_indexes = [row["slice_index"] for row in cur.fetchall()]
+        status = RUN_RUNNING
+        if not slice_indexes:
+            # A successful no-op is terminal. Leaving it as `running` makes the
+            # next run incorrectly relabel a successful task as failed.
+            cur.execute(
+                "update sync_run set status = %s, updated_at = now() where run_id = %s",
+                (RUN_COMMITTED, run_id),
+            )
+            cur.execute("delete from sync_lease where run_id = %s", (run_id,))
+            status = RUN_COMMITTED
+
+    return {
+        "run_id": run_id,
+        "connector": connector.name,
+        "stream": connector.stream,
+        "kind": kind,
+        "window_start": since.isoformat(),
+        "window_end": until.isoformat(),
+        "slice_indexes": slice_indexes,
+        "status": status,
+        "orphaned_rows_cleared": orphaned,
+    }
+
+
+def open_run(
+    connector: Connector,
+    *,
+    now: datetime | None = None,
+    run_id: str | None = None,
+) -> dict:
+    """Claim a sync run and lay down all checkpoint rows before fan-out."""
+    now = to_utc(now or datetime.now(UTC))
+    run_id = run_id or new_run_id()
+
+    stored = read_watermark(connector)
+    since = stored if stored is not None else initial_watermark(now=now)
+    windows = connector.plan_windows(since, now)
+    result = _claim_window_run(
+        connector,
+        run_id=run_id,
+        kind="sync",
+        since=since,
+        until=now,
+        windows=windows,
+    )
 
     log_event(
         logging.INFO,
@@ -264,27 +426,51 @@ def open_run(connector: Connector, *, now: datetime | None = None, run_id: str |
         run_id=run_id,
         connector=connector.name,
         stream=connector.stream,
-        window_start=since,
-        window_end=until,
-        slices=len(windows),
+        window_start=result["window_start"],
+        window_end=result["window_end"],
+        slices=len(result["slice_indexes"]),
         cold_start=stored is None,
-        orphaned_rows_cleared=orphaned,
+        orphaned_rows_cleared=result["orphaned_rows_cleared"],
+        status=result["status"],
     )
-    return {
-        "run_id": run_id,
-        "connector": connector.name,
-        "stream": connector.stream,
-        "window_start": since.isoformat(),
-        "window_end": until.isoformat(),
-        "slice_indexes": [window.index for window in windows],
-    }
+    return result
+
+
+def open_backfill_run(
+    connector: Connector,
+    *,
+    since: datetime,
+    until: datetime,
+    run_id: str,
+) -> dict:
+    """Claim one checkpointed window without changing incremental state."""
+    from connectors.base import Window
+
+    result = _claim_window_run(
+        connector,
+        run_id=run_id,
+        kind="backfill",
+        since=to_utc(since),
+        until=to_utc(until),
+        windows=[Window(index=0, start=to_utc(since), end=to_utc(until))],
+    )
+    log_event(
+        logging.INFO,
+        "backfill_opened",
+        run_id=run_id,
+        connector=connector.name,
+        window_start=result["window_start"],
+        window_end=result["window_end"],
+    )
+    return result
 
 
 def get_run(run_id: str) -> dict | None:
     with transaction() as cur:
         cur.execute(
             """
-            select run_id, connector, stream, window_start, window_end, status, rows_loaded
+            select run_id, connector, stream, kind, window_start, window_end,
+                   status, rows_loaded
               from sync_run where run_id = %s
             """,
             (run_id,),
@@ -292,27 +478,27 @@ def get_run(run_id: str) -> dict | None:
         return cur.fetchone()
 
 
-def mark_run_status(run_id: str, status: str, *, rows_loaded: int | None = None) -> None:
+def fail_run(run_id: str) -> bool:
+    """Fail and release a run unless it already committed.
+
+    The parent can be canceled after `advance_watermark` committed but before the
+    result reached it. Never let that cancellation downgrade durable success.
+    """
     with transaction() as cur:
         cur.execute(
             """
             update sync_run
-               set status = %s,
-                   rows_loaded = coalesce(%s, rows_loaded),
-                   updated_at = now()
+               set status = %s, updated_at = now()
              where run_id = %s
+               and status <> %s
+            returning run_id
             """,
-            (status, rows_loaded, run_id),
+            (RUN_FAILED, run_id, RUN_COMMITTED),
         )
-
-
-def incomplete_slices(run_id: str) -> list[int]:
-    with transaction() as cur:
-        cur.execute(
-            "select slice_index from sync_slice where run_id = %s and status <> %s order by slice_index",
-            (run_id, SLICE_COMPLETE),
-        )
-        return [row["slice_index"] for row in cur.fetchall()]
+        changed = cur.fetchone() is not None
+        if changed:
+            cur.execute("delete from sync_lease where run_id = %s", (run_id,))
+        return changed
 
 
 def advance_watermark(run_id: str) -> dict:
@@ -322,19 +508,51 @@ def advance_watermark(run_id: str) -> dict:
     `load_batch` did not finish, the run is not `loaded`, the watermark does not
     move, and the next run re-covers the same window.
     """
-    run = get_run(run_id)
-    if run is None:
-        raise ValueError(f"unknown run_id {run_id!r}")
-
-    if run["status"] != RUN_LOADED:
-        raise RuntimeError(
-            f"refusing to advance watermark for run {run_id!r} with status {run['status']!r}: "
-            f"only a {RUN_LOADED!r} run has durably landed its rows"
-        )
-
-    watermark = next_watermark(run["window_end"])
-
     with transaction() as cur:
+        cur.execute(
+            """
+            select run_id, connector, stream, kind, window_end, status
+              from sync_run
+             where run_id = %s
+             for update
+            """,
+            (run_id,),
+        )
+        run = cur.fetchone()
+        if run is None:
+            raise ValueError(f"unknown run_id {run_id!r}")
+        if run["kind"] != "sync":
+            raise RuntimeError(
+                f"run {run_id!r} is a {run['kind']!r} run and has no incremental watermark"
+            )
+
+        if run["status"] == RUN_COMMITTED:
+            # A task response can be lost after the transaction commits. Returning
+            # the durable result makes the configured task retries idempotent.
+            cur.execute(
+                "select watermark from sync_state where connector = %s and stream = %s",
+                (run["connector"], run["stream"]),
+            )
+            state = cur.fetchone()
+            if state is None:
+                raise RuntimeError(f"committed run {run_id!r} has no sync_state row")
+            stored = state["watermark"]
+            return {
+                "run_id": run_id,
+                "watermark": stored.isoformat(),
+                "status": RUN_COMMITTED,
+                "already_committed": True,
+            }
+
+        if run["status"] != RUN_LOADED:
+            raise RuntimeError(
+                f"refusing to advance watermark for run {run_id!r} with status "
+                f"{run['status']!r}: only a {RUN_LOADED!r} run has durably landed its rows"
+            )
+
+        renew_lease(cur, run_id)
+        watermark = next_watermark(run["window_end"])
+
         # greatest(...) keeps the watermark monotonic. Without it, a late-finishing
         # run for an older window could drag it backwards and cause every
         # subsequent run to re-sync ground already covered.
@@ -354,6 +572,7 @@ def advance_watermark(run_id: str) -> dict:
             "update sync_run set status = %s, updated_at = now() where run_id = %s",
             (RUN_COMMITTED, run_id),
         )
+        cur.execute("delete from sync_lease where run_id = %s", (run_id,))
 
     log_event(
         logging.INFO,
@@ -363,4 +582,47 @@ def advance_watermark(run_id: str) -> dict:
         watermark=stored,
         overlap_seconds=overlap_seconds(),
     )
-    return {"run_id": run_id, "watermark": stored.isoformat(), "status": RUN_COMMITTED}
+    return {
+        "run_id": run_id,
+        "watermark": stored.isoformat(),
+        "status": RUN_COMMITTED,
+        "already_committed": False,
+    }
+
+
+def complete_without_watermark(run_id: str) -> dict:
+    """Commit a loaded backfill and release its lease without touching sync_state."""
+    with transaction() as cur:
+        cur.execute(
+            """
+            select kind, status
+              from sync_run
+             where run_id = %s
+             for update
+            """,
+            (run_id,),
+        )
+        run = cur.fetchone()
+        if run is None:
+            raise ValueError(f"unknown run_id {run_id!r}")
+        if run["kind"] != "backfill":
+            raise RuntimeError(f"run {run_id!r} is not a backfill")
+        if run["status"] == RUN_COMMITTED:
+            return {
+                "run_id": run_id,
+                "status": RUN_COMMITTED,
+                "already_committed": True,
+            }
+        if run["status"] != RUN_LOADED:
+            raise RuntimeError(
+                f"refusing to complete backfill {run_id!r} from status {run['status']!r}"
+            )
+
+        renew_lease(cur, run_id)
+        cur.execute(
+            "update sync_run set status = %s, updated_at = now() where run_id = %s",
+            (RUN_COMMITTED, run_id),
+        )
+        cur.execute("delete from sync_lease where run_id = %s", (run_id,))
+
+    return {"run_id": run_id, "status": RUN_COMMITTED, "already_committed": False}

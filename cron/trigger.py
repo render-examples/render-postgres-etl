@@ -4,9 +4,9 @@ This exists because Workflows do not yet support native scheduling. It is a thin
 trigger-and-watch script and nothing else — no business logic belongs here.
 
 Staying alive for the duration of the run is not incidental. Render will not start
-a second instance of a cron job while the previous one is still running, so
-polling to completion is also what prevents two overlapping syncs from fighting
-over the same watermark.
+a second scheduled instance of a cron job while the previous one is still
+running. Dashboard, API, and backfill starts are serialized separately by the
+Postgres lease claimed in `tasks/state.py`.
 
 Required env vars:
   RENDER_API_KEY        Render API key with permission to start task runs
@@ -20,6 +20,7 @@ Optional:
                         is not a sync failure and is not reported as one.
   LOG_LEVEL             default INFO
 """
+
 from __future__ import annotations
 
 import json
@@ -85,7 +86,9 @@ def get_task_run_with_retries(client, run_id: str):
         try:
             return client.workflows.get_task_run(run_id)
         except Exception as exc:
-            logger.warning(f"transient error polling run_id={run_id} (attempt {attempt}/{POLL_ERROR_MAX_ATTEMPTS}): {exc}")
+            logger.warning(
+                f"transient error polling run_id={run_id} (attempt {attempt}/{POLL_ERROR_MAX_ATTEMPTS}): {exc}"
+            )
             if attempt < POLL_ERROR_MAX_ATTEMPTS:
                 time.sleep(POLL_ERROR_BACKOFF_SECONDS)
     return None
@@ -107,12 +110,18 @@ def watch_task_run(client, run):
 
         refreshed = get_task_run_with_retries(client, run.id)
         if refreshed is None:
-            logger.warning(f"could not refresh run_id={run.id} this cycle — keeping last known status")
+            logger.warning(
+                f"could not refresh run_id={run.id} this cycle — keeping last known status"
+            )
             continue
         run = refreshed
-        logger.info(f"polling run_id={run.id} status={status_value(run)} elapsed={elapsed}s")
+        logger.info(
+            f"polling run_id={run.id} status={status_value(run)} elapsed={elapsed}s"
+        )
 
-    logger.info(f"run finished run_id={run.id} status={status_value(run)} elapsed={elapsed}s")
+    logger.info(
+        f"run finished run_id={run.id} status={status_value(run)} elapsed={elapsed}s"
+    )
     return run
 
 

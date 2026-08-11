@@ -6,12 +6,13 @@ page 47 of a run resumes at page 47, and every write is an idempotent upsert
 guarded so a replayed older record can never overwrite a newer one.
 
 It runs end to end with no external credentials — the default connector is a
-deterministic synthetic source — and you swap in your own API by adding one file.
+deterministic synthetic source. A new API is one connector file plus its contract
+tests; no orchestration registry changes.
 
 ```
 run_sync                                   [orchestrator, no retries]
 ├─ migrate                                 idempotent DDL
-├─ open_run                                claims a run, computes [since, until)
+├─ open_run                                claims a DB lease, computes [since, until)
 ├─ fetch_slice ×8   ── in parallel ──▶     each paginates its own time window,
 │                                          checkpointing after every page
 ├─ load_batch                              staging → target, guarded upsert
@@ -49,8 +50,10 @@ in any log to tell you.
 
 The cron job exists because Workflows do not yet support native scheduling. It is
 a thin trigger-and-watch script, not a place for business logic. Keeping it alive
-for the duration of the run is also what prevents two overlapping syncs: Render
-will not start a second instance of a cron job while the first is still running.
+prevents overlapping **scheduled** cron instances. It cannot serialize Dashboard,
+API, and backfill starts, so `open_run` also claims a Postgres lease on
+`(connector, stream)`. A second active run fails before it can write or clean
+staging.
 
 `sync-db` holds both the data and the state on purpose. The watermark advancing
 and the rows landing need to be transactionally related, and a second datastore
@@ -125,7 +128,7 @@ Trigger `run_sync`. In the Dashboard you get the run tree, with eight
 seven days at one synthetic record per 15 seconds:
 
 ```sql
-select count(*), min(source_updated_at), max(source_updated_at) from charges;
+select count(*), min(source_updated_at), max(source_updated_at) from fake_charges;
 --  40320 | ...
 ```
 
@@ -133,6 +136,7 @@ The state tables are worth a look too, because they are the whole mechanism:
 
 ```sql
 select * from sync_state;                              -- one row, the watermark
+select * from sync_lease;                              -- empty after completion
 select slice_index, pages_fetched, rows_staged, cursor, status
   from sync_slice where run_id = (select run_id from sync_run
                                   order by created_at desc limit 1);
@@ -178,55 +182,58 @@ The same behavior, asserted rather than demonstrated, is in
 | `attempts` | how many times this slice has been tried |
 | `status` | `pending` / `complete` |
 
-Each page is written in **one transaction** that inserts the staged rows *and*
-advances `cursor`:
+Each page is written in **one transaction** that inserts the staged rows,
+advances `cursor`, renews the run lease, and marks the final page complete:
 
 ```
 page 46 ──┐
-          ├─ BEGIN ─ insert 100 rows into stg_charges ─ set cursor='47' ─ COMMIT   ✓ durable
+          ├─ BEGIN ─ insert 100 rows into stg_fake_charges ─ set cursor='47' ─ COMMIT   ✓ durable
 page 47 ──┐
           ├─ BEGIN ─ insert 100 rows ─ ✗ crash
           └─ ROLLBACK: no rows, cursor still '47'
                                     ↓
                         retry reads cursor='47', resumes there
                                     ↓
-          ├─ BEGIN ─ insert 100 rows into stg_charges ─ set cursor='48' ─ COMMIT   ✓
+          ├─ BEGIN ─ insert rows ─ set cursor='48' ─ set status='complete' ─ COMMIT   ✓
 ```
 
 Both statements have to be in the same transaction. If the rows committed but the
 cursor did not, the retry would duplicate work; if the cursor committed but the
 rows did not, the page would be skipped and its records lost with no error
-anywhere. A crash therefore costs exactly one page, whether the retry comes from
-Render's retry engine or from a re-triggered run.
+anywhere. The terminal status is in that same commit because the final page has no
+next cursor; otherwise a lost response after the last page would restart at page
+1. A crash therefore costs exactly one page.
 
 ## How idempotency actually works
 
 ```sql
-insert into charges (id, amount, currency, status, source_updated_at)
-select distinct on (id) id, amount, currency, status, source_updated_at
-  from stg_charges
+insert into stg_fake_charges (run_id, id, ..., source_updated_at)
+values (...)
+on conflict (run_id, id) do update set ...
+ where stg_fake_charges.source_updated_at < excluded.source_updated_at;
+
+insert into fake_charges (id, amount, currency, status, source_updated_at)
+select id, amount, currency, status, source_updated_at
+  from stg_fake_charges
  where run_id = %s
- order by id, source_updated_at desc
 on conflict (id) do update set
     amount            = excluded.amount,
     currency          = excluded.currency,
     status            = excluded.status,
     source_updated_at = excluded.source_updated_at
- where charges.source_updated_at < excluded.source_updated_at;
+ where fake_charges.source_updated_at <= excluded.source_updated_at;
 ```
 
-Two clauses carry it:
+Two write boundaries carry it:
 
-**The `where` on the update** is the part people leave out. Without it, a replayed
-older page silently reverts a row that a later page already corrected. With it, an
-older row matches nothing and is skipped, so at-least-once delivery is safe and so
-is out-of-order replay.
+**Staging keeps the newest source version.** Stripe returns events newest-first.
+The strict `<` guard means an older event later in that stream cannot replace it;
+a timestamp tie keeps the first event, as required by the `Page` contract.
 
-**`distinct on … order by … source_updated_at desc`** picks the newest staged
-version of each record. Necessary because two slices can legitimately stage
-different rows that map to the same target key — a Stripe charge updated twice
-produces two events in two different time windows — and Postgres rejects an
-`on conflict do update` that would touch the same row twice in one statement.
+**The target rejects stale replays.** Without this guard, an older page silently
+reverts a correction already loaded by another run. Equality is accepted at this
+boundary so a late event with Stripe's second-resolution timestamp can replace an
+earlier snapshot selected for the same second.
 
 ### The watermark
 
@@ -240,7 +247,9 @@ Overlapping slightly on every run costs a few redundant upserts, which the
 It refuses to advance for a run whose `load_batch` did not commit. That is what
 keeps a failed load from being forgotten: the watermark stays put and the next run
 re-covers the same window. The update is `greatest(watermark, new)`, so a
-late-finishing run for an older window cannot drag it backwards.
+late-finishing run for an older window cannot drag it backwards. A retry after a
+lost success response returns the already-committed watermark instead of turning
+durable success into a failed run.
 
 ## Swap in your own API
 
@@ -262,9 +271,14 @@ class Connector(Protocol):
 
 `Page` is `{rows, next_cursor, has_more}`. `normalize` returns a row matching
 `columns`. `plan_windows` is usually one line — `even_windows(since, until,
-slice_count())`. Nothing else in the template knows your source exists: add
-`connectors/yours.py`, set `SYNC_CONNECTOR=yours`, done. There is no registry to
-update, and `tests/` needs no changes to keep passing.
+sync_config().slice_count)`. Nothing else in the pipeline knows your source
+exists: add `connectors/yours.py`, set `SYNC_CONNECTOR=yours`, and add connector
+contract tests. There is no orchestration registry to update.
+
+Give each connector its own target table. The migration records table ownership
+and gives each connector a distinct staging table, so incompatible sources cannot
+silently share a physical schema. Additive columns are applied automatically;
+type or primary-key drift fails during migration with a connector-level error.
 
 `columns` is declared, never inferred from an API response. That is deliberate —
 see non-goals.
@@ -282,10 +296,12 @@ and wrong in most of the columns anyone cares about.
 
 `/v1/events` is the only Stripe surface with a monotonic change-ordering field
 (`event.created`). It supports the `created[gte]` / `created[lt]` window filtering
-that `plan_windows` needs, and it carries the full object in `data.object`, so
-`normalize` has everything it needs without a second request per record. Note that
-`source_updated_at` comes from `event.created` — the moment the object *changed* —
-not from the charge's own `created`.
+that `plan_windows` needs. Charge events carry a full Charge in `data.object`;
+`charge.dispute.*` events carry a Dispute, so the connector follows its `charge`
+reference and retrieves the related Charge before normalization. Any unexpected
+object type fails instead of creating a bogus charge row. `source_updated_at`
+comes from `event.created` — the moment the object changed — not from the charge's
+own `created`.
 
 Ask this of any source before you sync it: **is there a field that changes every
 time the record changes, and can I filter and order by it?** If not, you cannot
@@ -294,14 +310,16 @@ that.
 
 Its one real limitation: Stripe retains events for 30 days, so an initial
 backfill older than that has to page `/v1/charges` by `created`. That ships as the
-one-shot `backfill` task, not as a branch inside `run_sync`:
+separate `backfill` graph, not as a branch inside `run_sync`:
 
 ```bash
 render workflows tasks start backfill --input='{"since": "2025-01-01T00:00:00Z"}'
 ```
 
-Backfill reuses the same staging table and the same guarded upsert, so it cannot
-clobber newer live data, and it never touches the watermark.
+`open_backfill → fetch_backfill_slice → load_batch → complete_backfill` uses the
+same page checkpoints and connector lease as incremental sync. Its leaf fetch
+task can retry without restarting history, it cannot overlap `run_sync`, and
+completion never touches the incremental watermark.
 
 **The contrasting shape:** Shopify's object endpoints *do* expose a
 change-ordering field (`updated_at_min`), so there `fetch_page` pages the object
@@ -312,15 +330,18 @@ simpler connector — which is how you know the seam is real.
 
 | Env var | Default | Purpose |
 | --- | --- | --- |
-| `DATABASE_URL` | — | From `sync-db`; wired in `render.yaml` |
+| `DATABASE_URL` | — | Set manually on the Workflow from `sync-db`'s internal URL |
 | `SYNC_CONNECTOR` | `fake` | Which connector module to load |
 | `SYNC_SLICE_COUNT` | `8` | Fan-out width |
 | `SYNC_OVERLAP_SECONDS` | `300` | Lateness buffer on watermark advance |
 | `SYNC_INITIAL_WATERMARK` | `7d` | Cold-start bound; a relative age or an ISO timestamp |
 | `SYNC_PAGE_SIZE` | `100` | Passed to the connector |
 | `SYNC_STATEMENT_TIMEOUT_MS` | `120000` | Per-session Postgres statement timeout |
+| `SYNC_LEASE_SECONDS` | `9000` | Active-run lease; minimum 7500 |
 | `STRIPE_API_KEY` | unset | Only read by the Stripe connector |
 | `STRIPE_EVENT_TYPES` | charge events | Comma-separated event types to sync |
+| `STRIPE_EVENT_RETENTION_DAYS` | `30` | Fail-fast boundary for `/v1/events` |
+| `STRIPE_REQUEST_TIMEOUT_SECONDS` | `30` | Per-request HTTP timeout |
 | `FAKE_INTERVAL_SECONDS` | `15` | Synthetic record spacing |
 | `FAKE_FAIL_ON_PAGE` | unset | Inject a one-shot failure on this page |
 | `FAKE_FAIL_ON_SLICE` | `0` | Which slice injects it; `*` for all |
@@ -336,6 +357,8 @@ simpler connector — which is how you know the seam is real.
 | `load_batch` | `standard` | 900s | 2 |
 | `advance_watermark` | `starter` | 60s | 3 |
 | `open_run`, `migrate` | `starter` | 120s / 300s | 3 |
+| `backfill` | `standard` | 28800s | **none** |
+| `fetch_backfill_slice` | `starter` | 6000s | 3 |
 
 `run_sync` disables retries deliberately. Retrying an orchestrator re-executes it
 from the top with no memory of the prior attempt's children, which turns a timeout
@@ -351,13 +374,15 @@ smaller plan is also the correct choice: eight of them run at once.
 
 ```
 main.py                  Workflows app, task registration, run_sync DAG
+config.py                validated runtime configuration
 db.py                    connection helper, transaction context manager
 tasks/
   fetch.py               fetch_slice: paginate one window, checkpoint each page
   load.py                staging → target upsert
+  sql.py                 version-aware staging and target SQL
   state.py               watermark, run, and slice bookkeeping
   migrate.py             idempotent DDL
-  backfill.py            one-shot historical load
+  backfill.py            checkpointed historical pagination adapter
 connectors/
   base.py                Connector protocol, Window, Page, Column
   fake.py                deterministic synthetic source (the default)
@@ -369,6 +394,8 @@ tests/
   test_watermark.py      watermark never advances past a failed load
   test_windows.py        slices cover the window exactly once
   test_connectors.py     the seam, and Stripe's event-vs-created choice
+  test_config.py         unsafe environment values fail fast
+  test_backfill.py       resume and lease behavior for historical loads
   test_trigger.py        cron trigger helpers, incl. SDK status drift
   test_end_to_end.py     the whole pipeline against a real Postgres
 render.yaml
@@ -381,7 +408,7 @@ of the unit tests and keeps `main.py` readable as a description of the pipeline.
 ## Tests
 
 ```bash
-pip install -r requirements.txt pytest
+pip install -r requirements-dev.txt
 pytest
 ```
 
@@ -400,12 +427,21 @@ TEST_DATABASE_URL=postgresql:///api_sync_test pytest
 Run those before trusting any change to the upsert. They're the only place the
 guard clause is executed rather than inspected.
 
+GitHub Actions runs the complete suite against Postgres 17, plus Ruff's
+correctness, modernization, and formatting checks, on every push and pull
+request.
+
 ## Production notes
 
 **Fan-out width vs. concurrent-run limits.** A workspace has a maximum number of
 concurrent task runs. `SYNC_SLICE_COUNT=8` is deliberately modest so one sync does
 not starve everything else running in the workspace. Raise it for a wide backfill,
 but remember every other workflow shares that ceiling.
+
+**One active run per connector/stream.** `sync_lease` is the serialization
+boundary for cron, Dashboard, API, and backfill starts. Every committed page
+renews it. The minimum lease duration exceeds every leaf task timeout, so cleanup
+only takes ownership after the prior writer can no longer be alive.
 
 **Rate limiting.** `fetch_slice` has no throttle. Eight slices paginating at once
 is eight concurrent request streams, which is enough to hit a per-second limit on

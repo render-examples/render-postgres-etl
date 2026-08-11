@@ -5,6 +5,7 @@ the Render SDK. That is a deliberate tradeoff with a real failure mode: if the S
 renames or adds a terminal status, the watcher would poll a finished run forever or
 report a false failure. The drift test below is what makes the tradeoff safe.
 """
+
 from __future__ import annotations
 
 import importlib.util
@@ -13,7 +14,9 @@ from enum import Enum
 
 import pytest
 
-_TRIGGER_PATH = os.path.join(os.path.dirname(os.path.dirname(os.path.abspath(__file__))), "cron", "trigger.py")
+_TRIGGER_PATH = os.path.join(
+    os.path.dirname(os.path.dirname(os.path.abspath(__file__))), "cron", "trigger.py"
+)
 _spec = importlib.util.spec_from_file_location("sync_trigger", _TRIGGER_PATH)
 trigger = importlib.util.module_from_spec(_spec)
 _spec.loader.exec_module(trigger)

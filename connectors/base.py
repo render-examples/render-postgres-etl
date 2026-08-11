@@ -7,6 +7,7 @@ those are the same for every source, and live in `tasks/`.
 To add a source, add one file next to this one implementing `Connector`, then
 set `SYNC_CONNECTOR` to its module name.
 """
+
 from __future__ import annotations
 
 import importlib
@@ -15,6 +16,8 @@ import re
 from dataclasses import dataclass
 from datetime import UTC, datetime, timedelta
 from typing import Protocol, runtime_checkable
+
+from config import sync_config
 
 # The column every target table must carry: the source's change-ordering field,
 # normalized to a timestamptz. The upsert guard in tasks/load.py compares it to
@@ -40,7 +43,9 @@ class Column:
 
     def __post_init__(self) -> None:
         if not _TYPE_PATTERN.match(self.type):
-            raise ValueError(f"unsupported column type for {self.name!r}: {self.type!r}")
+            raise ValueError(
+                f"unsupported column type for {self.name!r}: {self.type!r}"
+            )
 
 
 @dataclass(frozen=True)
@@ -64,6 +69,12 @@ class Page:
 
     `next_cursor` is opaque to everything except the connector that produced it.
     It is what gets checkpointed, so it must be enough on its own to resume.
+
+    If two records have the same primary key and `source_updated_at`, their order
+    must be newest-first across the paginated stream. Staging intentionally keeps
+    the first row for a timestamp tie. This gives second-resolution APIs such as
+    Stripe a deterministic replay rule without pretending their timestamps form
+    a strict total order.
     """
 
     rows: list[dict]
@@ -87,7 +98,9 @@ class Connector(Protocol):
 
 
 def staging_table(connector: Connector) -> str:
-    return f"stg_{connector.stream}"
+    # Include the connector name so two sources exposing the same stream cannot
+    # accidentally share an incompatible staging schema.
+    return f"stg_{connector.name}_{connector.stream}"
 
 
 def column_names(connector: Connector) -> tuple[str, ...]:
@@ -102,8 +115,27 @@ def validate(connector: Connector) -> None:
     several tasks later.
     """
     names = column_names(connector)
+    identifiers = {
+        "connector name": connector.name,
+        "stream": connector.stream,
+        "target table": connector.target_table,
+        "staging table": staging_table(connector),
+        **{f"column {name!r}": name for name in names},
+    }
+    for label, identifier in identifiers.items():
+        if not re.fullmatch(r"[A-Za-z_][A-Za-z0-9_]*", identifier):
+            raise ValueError(
+                f"connector {connector.name!r} has an invalid {label}: {identifier!r}"
+            )
+        if len(identifier.encode()) > 63:
+            raise ValueError(
+                f"connector {connector.name!r} {label} exceeds Postgres's 63-byte identifier limit"
+            )
+
     if len(set(names)) != len(names):
-        raise ValueError(f"connector {connector.name!r} declares duplicate columns: {names}")
+        raise ValueError(
+            f"connector {connector.name!r} declares duplicate columns: {names}"
+        )
     if SOURCE_UPDATED_AT not in names:
         raise ValueError(
             f"connector {connector.name!r} must declare a {SOURCE_UPDATED_AT!r} column; "
@@ -113,7 +145,9 @@ def validate(connector: Connector) -> None:
         raise ValueError(f"connector {connector.name!r} must declare a primary_key")
     missing = [key for key in connector.primary_key if key not in names]
     if missing:
-        raise ValueError(f"connector {connector.name!r} primary_key references unknown columns: {missing}")
+        raise ValueError(
+            f"connector {connector.name!r} primary_key references unknown columns: {missing}"
+        )
     if SOURCE_UPDATED_AT in connector.primary_key:
         raise ValueError(
             f"connector {connector.name!r} cannot use {SOURCE_UPDATED_AT!r} in its primary_key: "
@@ -144,7 +178,7 @@ def even_windows(since: datetime, until: datetime, count: int) -> list[Window]:
 
 
 def page_size() -> int:
-    return int(os.getenv("SYNC_PAGE_SIZE", "100"))
+    return sync_config().page_size
 
 
 def load_connector(name: str | None = None) -> Connector:
@@ -160,7 +194,13 @@ def load_connector(name: str | None = None) -> Connector:
     try:
         module = importlib.import_module(f"connectors.{name}")
     except ModuleNotFoundError as exc:
-        raise ValueError(f"unknown connector {name!r}: no connectors/{name}.py") from exc
+        # Only translate a missing connector module. A connector's own missing
+        # dependency is a setup error and must retain its original traceback.
+        if exc.name == f"connectors.{name}":
+            raise ValueError(
+                f"unknown connector {name!r}: no connectors/{name}.py"
+            ) from exc
+        raise
 
     connector = getattr(module, "CONNECTOR", None)
     if connector is None:

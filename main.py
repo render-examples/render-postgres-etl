@@ -8,6 +8,7 @@ Task plans, timeouts, and retries are set per task below. They are not incidenta
 — see the comments; several of them are the difference between a correct sync and
 one that quietly duplicates or loses data.
 """
+
 from __future__ import annotations
 
 import asyncio
@@ -17,11 +18,15 @@ from render_sdk import Retry, Workflows
 
 from connectors.base import load_connector
 from db import log_event
+from tasks.backfill import backfill_window
+from tasks.backfill import fetch_backfill_slice as _fetch_backfill_slice
+from tasks.backfill import open_backfill as _open_backfill
 from tasks.fetch import fetch_slice as _fetch_slice
 from tasks.load import load_batch as _load_batch
 from tasks.migrate import migrate as _migrate
-from tasks.state import RUN_FAILED, advance_watermark as _advance_watermark
-from tasks.state import mark_run_status, open_run as _open_run
+from tasks.state import advance_watermark as _advance_watermark
+from tasks.state import complete_without_watermark as _complete_without_watermark
+from tasks.state import fail_run, new_run_id, open_run as _open_run
 
 app = Workflows(
     default_retry=Retry(max_retries=2, wait_duration_ms=2000, backoff_scaling=2),
@@ -34,13 +39,21 @@ app = Workflows(
 # but they are registered tasks anyway so each one shows up as its own row in the
 # Dashboard run tree. Being able to see where a run got to is a large part of what
 # this template is for.
-@app.task(plan="starter", timeout_seconds=120, retry=Retry(max_retries=3, wait_duration_ms=2000, backoff_scaling=2))
-def open_run(connector: str | None = None) -> dict:
+@app.task(
+    plan="starter",
+    timeout_seconds=120,
+    retry=Retry(max_retries=3, wait_duration_ms=2000, backoff_scaling=2),
+)
+def open_run(run_id: str, connector: str | None = None) -> dict:
     """Claim a run row and compute the window this run is responsible for."""
-    return _open_run(load_connector(connector))
+    return _open_run(load_connector(connector), run_id=run_id)
 
 
-@app.task(plan="starter", timeout_seconds=300, retry=Retry(max_retries=3, wait_duration_ms=2000, backoff_scaling=2))
+@app.task(
+    plan="starter",
+    timeout_seconds=300,
+    retry=Retry(max_retries=3, wait_duration_ms=2000, backoff_scaling=2),
+)
 def migrate(connector: str | None = None) -> dict:
     return _migrate(load_connector(connector))
 
@@ -62,13 +75,21 @@ def fetch_slice(run_id: str, slice_index: int, connector: str | None = None) -> 
     return _fetch_slice(load_connector(connector), run_id, slice_index)
 
 
-@app.task(plan="standard", timeout_seconds=900, retry=Retry(max_retries=2, wait_duration_ms=5000, backoff_scaling=2))
+@app.task(
+    plan="standard",
+    timeout_seconds=900,
+    retry=Retry(max_retries=2, wait_duration_ms=5000, backoff_scaling=2),
+)
 def load_batch(run_id: str, connector: str | None = None) -> dict:
     """Staging → target, as one idempotent guarded upsert."""
     return _load_batch(load_connector(connector), run_id)
 
 
-@app.task(plan="starter", timeout_seconds=60, retry=Retry(max_retries=3, wait_duration_ms=2000, backoff_scaling=2))
+@app.task(
+    plan="starter",
+    timeout_seconds=60,
+    retry=Retry(max_retries=3, wait_duration_ms=2000, backoff_scaling=2),
+)
 def advance_watermark(run_id: str) -> dict:
     """Move the watermark forward. Refuses unless `load_batch` committed."""
     return _advance_watermark(run_id)
@@ -91,24 +112,26 @@ async def run_sync(connector: str | None = None, **_unused_input) -> dict:
     so any failure anywhere above it leaves the window un-acknowledged and the
     next run covers it again.
     """
+    # Resolve once and pass the explicit name to every fresh task instance. An
+    # environment change during a long run cannot switch connectors mid-graph.
+    connector = connector or load_connector().name
     summary: dict = {
         "status": "running",
-        "connector": connector or load_connector().name,
+        "connector": connector,
         "unused_input_keys": sorted(_unused_input.keys()),
     }
-    run_id: str | None = None
+    run_id = new_run_id()
 
     try:
         await migrate(connector=connector)
 
-        run = await open_run(connector=connector)
-        run_id = run["run_id"]
+        run = await open_run(run_id=run_id, connector=connector)
         summary["run"] = run
 
         slice_indexes = run["slice_indexes"]
         if not slice_indexes:
-            # The watermark is already at or past `now` — normal for a schedule
-            # that fires more often than the overlap buffer is wide.
+            # A clock rollback or a watermark exactly equal to `now` can produce
+            # a no-op. open_run has already committed and released its lease.
             summary["status"] = "empty"
             log_event(logging.INFO, "sync_empty_window", run_id=run_id)
             return summary
@@ -142,25 +165,110 @@ async def run_sync(connector: str | None = None, **_unused_input) -> dict:
         # rather than leaving a row stuck in `running` forever.
         summary["status"] = "failed"
         summary["error"] = str(exc) or exc.__class__.__name__
-        if run_id:
-            try:
-                mark_run_status(run_id, RUN_FAILED)
-            except Exception as mark_exc:
-                log_event(logging.WARNING, "run_status_update_failed", run_id=run_id, error=str(mark_exc))
+        try:
+            fail_run(run_id)
+        except Exception as mark_exc:
+            log_event(
+                logging.WARNING,
+                "run_status_update_failed",
+                run_id=run_id,
+                error=str(mark_exc),
+            )
         log_event(logging.ERROR, "sync_failed", run_id=run_id, error=summary["error"])
         raise
 
 
-# Not part of `run_sync`. Stripe retains events for 30 days, so an initial
-# backfill beyond that window has to page the object endpoint by `created`
-# instead. That is a genuinely different traversal, and putting it behind a
-# branch inside `run_sync` would make the normal path harder to read for
-# something that runs once. Run it manually, then let `run_sync` take over.
-@app.task(plan="standard", timeout_seconds=7200, retry=Retry(max_retries=2, wait_duration_ms=5000, backoff_scaling=2))
-def backfill(since: str, until: str | None = None, connector: str | None = None) -> dict:
-    from tasks.backfill import backfill as _backfill
+@app.task(
+    plan="starter",
+    timeout_seconds=120,
+    retry=Retry(max_retries=3, wait_duration_ms=2000, backoff_scaling=2),
+)
+def open_backfill(
+    run_id: str,
+    since: str,
+    until: str,
+    connector: str | None = None,
+) -> dict:
+    return _open_backfill(
+        load_connector(connector),
+        run_id=run_id,
+        since=since,
+        until=until,
+    )
 
-    return _backfill(load_connector(connector), since=since, until=until)
+
+@app.task(
+    plan="starter",
+    timeout_seconds=6000,
+    retry=Retry(max_retries=3, wait_duration_ms=2000, backoff_scaling=2),
+)
+def fetch_backfill_slice(run_id: str, connector: str | None = None) -> dict:
+    """Page historical objects with the same durable checkpoint loop as sync."""
+    return _fetch_backfill_slice(load_connector(connector), run_id)
+
+
+@app.task(
+    plan="starter",
+    timeout_seconds=60,
+    retry=Retry(max_retries=3, wait_duration_ms=2000, backoff_scaling=2),
+)
+def complete_backfill(run_id: str) -> dict:
+    return _complete_without_watermark(run_id)
+
+
+# Stripe retains events for 30 days, so older history has to page the object
+# endpoint by `created`. This is a separate no-retry orchestrator for the same
+# reason as run_sync: only its child page task retries, using the persisted
+# cursor. Every phase remains visible in the Dashboard run tree.
+@app.task(
+    plan="standard",
+    # Four possible 6,000-second fetch attempts plus load/finalization headroom.
+    timeout_seconds=28800,
+    retry=Retry(max_retries=0, wait_duration_ms=0),
+)
+async def backfill(
+    since: str,
+    until: str | None = None,
+    connector: str | None = None,
+) -> dict:
+    connector = connector or load_connector().name
+    window_start, window_end = backfill_window(since, until)
+    run_id = new_run_id("backfill")
+    summary: dict = {
+        "run_id": run_id,
+        "connector": connector,
+        "window_start": window_start.isoformat(),
+        "window_end": window_end.isoformat(),
+        "status": "running",
+    }
+
+    try:
+        await migrate(connector=connector)
+        summary["run"] = await open_backfill(
+            run_id=run_id,
+            since=window_start.isoformat(),
+            until=window_end.isoformat(),
+            connector=connector,
+        )
+        summary["fetch"] = await fetch_backfill_slice(
+            run_id=run_id,
+            connector=connector,
+        )
+        summary["load"] = await load_batch(run_id=run_id, connector=connector)
+        summary["completion"] = await complete_backfill(run_id=run_id)
+        summary["status"] = "completed"
+        return summary
+    except BaseException:
+        try:
+            fail_run(run_id)
+        except Exception as mark_exc:
+            log_event(
+                logging.WARNING,
+                "backfill_status_update_failed",
+                run_id=run_id,
+                error=str(mark_exc),
+            )
+        raise
 
 
 if __name__ == "__main__":

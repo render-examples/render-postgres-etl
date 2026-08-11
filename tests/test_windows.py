@@ -8,6 +8,7 @@ but which quietly doubles the work.
 The interesting case is an unaligned window, because `until` is whatever `now`
 happened to be — never a round number.
 """
+
 from __future__ import annotations
 
 from datetime import UTC, datetime, timedelta
@@ -40,10 +41,19 @@ def drain(window: Window) -> tuple[list[str], int]:
 
 
 def grid_ids(since: datetime, until: datetime) -> set[str]:
-    """Every record that exists in `[since, until)`, computed independently."""
-    low = -(-int(since.timestamp()) // INTERVAL)
-    high = -(-int(until.timestamp()) // INTERVAL) - 1
-    return {f"chg_{index}" for index in range(low, high + 1)}
+    """Every grid point passing direct datetime bounds.
+
+    The deliberately wider candidate range keeps this oracle independent from
+    the connector's ceiling-division implementation.
+    """
+    epoch = datetime(1970, 1, 1, tzinfo=UTC)
+    low = int((since - epoch).total_seconds() // INTERVAL) - 1
+    high = int((until - epoch).total_seconds() // INTERVAL) + 1
+    return {
+        f"chg_{index}"
+        for index in range(low, high + 1)
+        if since <= epoch + timedelta(seconds=index * INTERVAL) < until
+    }
 
 
 def test_even_windows_partition_the_range():
@@ -85,7 +95,22 @@ def test_slices_cover_an_unaligned_window_exactly_once():
         fetched.extend(ids)
 
     assert len(fetched) == len(set(fetched)), "a record was fetched by two slices"
-    assert set(fetched) == grid_ids(since, until), "slices do not cover the window exactly"
+    assert set(fetched) == grid_ids(since, until), (
+        "slices do not cover the window exactly"
+    )
+
+
+def test_fractional_bounds_neither_include_before_start_nor_drop_before_end():
+    epoch = datetime(1970, 1, 1, tzinfo=UTC)
+    window = Window(
+        index=0,
+        start=epoch + timedelta(seconds=15, milliseconds=100),
+        end=epoch + timedelta(seconds=30, milliseconds=100),
+    )
+
+    ids, _ = drain(window)
+
+    assert ids == ["chg_2"]
 
 
 def test_default_fan_out_reaches_the_demo_failure_page():

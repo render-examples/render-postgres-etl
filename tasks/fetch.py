@@ -7,6 +7,7 @@ Returning a page of records so the orchestrator can hand it to a loader is the
 obvious first design, and it falls over as soon as the payload is real. This
 writes rows straight into staging and returns only counts and cursors.
 """
+
 from __future__ import annotations
 
 import logging
@@ -35,7 +36,12 @@ def run_slice(connector: Connector, store, run_id: str, slice_index: int) -> dic
     if state.status == SLICE_COMPLETE:
         # A retry of an already-finished slice, or a re-triggered run. Re-fetching
         # the window would be harmless but pointless.
-        log_event(logging.INFO, "slice_already_complete", run_id=run_id, slice_index=slice_index)
+        log_event(
+            logging.INFO,
+            "slice_already_complete",
+            run_id=run_id,
+            slice_index=slice_index,
+        )
         return _result(state, resumed=False, pages_this_attempt=0, skipped=True)
 
     attempt = store.begin_attempt(run_id, slice_index)
@@ -66,6 +72,13 @@ def run_slice(connector: Connector, store, run_id: str, slice_index: int) -> dic
 
     while True:
         page = connector.fetch_page(window, cursor)
+        if page.has_more and page.next_cursor is None:
+            # Persisting this page would leave no way to request the next one.
+            raise RuntimeError(
+                f"connector {connector.name!r} returned has_more=True with no next_cursor "
+                f"on page {pages_fetched + 1} of slice {slice_index}"
+            )
+
         rows = [connector.normalize(record) for record in page.rows]
 
         pages_fetched += 1
@@ -80,19 +93,12 @@ def run_slice(connector: Connector, store, run_id: str, slice_index: int) -> dic
             cursor=page.next_cursor,
             pages_fetched=pages_fetched,
             rows_staged=rows_staged,
+            complete=not page.has_more,
         )
 
         cursor = page.next_cursor
         if not page.has_more:
             break
-        if cursor is None:
-            # has_more with no cursor would loop forever on the same page.
-            raise RuntimeError(
-                f"connector {connector.name!r} returned has_more=True with no next_cursor "
-                f"on page {pages_fetched} of slice {slice_index}"
-            )
-
-    store.mark_complete(run_id, slice_index)
 
     state.cursor = cursor
     state.pages_fetched = pages_fetched
@@ -110,10 +116,14 @@ def run_slice(connector: Connector, store, run_id: str, slice_index: int) -> dic
         pages_this_attempt=pages_this_attempt,
         rows_staged=rows_staged,
     )
-    return _result(state, resumed=resumed, pages_this_attempt=pages_this_attempt, skipped=False)
+    return _result(
+        state, resumed=resumed, pages_this_attempt=pages_this_attempt, skipped=False
+    )
 
 
-def _result(state: SliceState, *, resumed: bool, pages_this_attempt: int, skipped: bool) -> dict:
+def _result(
+    state: SliceState, *, resumed: bool, pages_this_attempt: int, skipped: bool
+) -> dict:
     return {
         "run_id": state.run_id,
         "slice_index": state.slice_index,

@@ -9,6 +9,7 @@ to check the acceptance criteria that are about the pipeline as a whole:
 * running the same sync twice back to back leaves the target unchanged
 * a failed load leaves the watermark unmoved
 """
+
 from __future__ import annotations
 
 from datetime import UTC, datetime, timedelta
@@ -19,7 +20,13 @@ from connectors.base import staging_table
 from db import transaction
 from tasks.fetch import fetch_slice
 from tasks.load import load_batch
-from tasks.state import advance_watermark, open_run, read_watermark
+from tasks.state import (
+    ConcurrentRunError,
+    advance_watermark,
+    fail_run,
+    open_run,
+    read_watermark,
+)
 
 # One hour of a 15s grid is 240 records; 2 slices of 25-per-page is 5 pages each,
 # small enough to stay fast and still leave room to fail partway through.
@@ -36,7 +43,9 @@ def _small_sync(monkeypatch):
     monkeypatch.setenv("FAKE_INTERVAL_SECONDS", "15")
 
 
-def run_sync(connector, *, now: datetime = NOW, allow_slice_failure: bool = False) -> dict:
+def run_sync(
+    connector, *, now: datetime = NOW, allow_slice_failure: bool = False
+) -> dict:
     """`run_sync`'s graph, sequentially and without the SDK.
 
     Mirrors main.run_sync: open the run, fetch every slice, load, then advance the
@@ -63,7 +72,13 @@ def run_sync(connector, *, now: datetime = NOW, allow_slice_failure: bool = Fals
 
 def _charges() -> list[dict]:
     with transaction() as cur:
-        cur.execute("select * from charges order by id")
+        from psycopg import sql
+
+        cur.execute(
+            sql.SQL("select * from {table} order by id").format(
+                table=sql.Identifier("fake_charges")
+            )
+        )
         return cur.fetchall()
 
 
@@ -77,14 +92,14 @@ def test_clean_run_lands_every_record(pg):
     result = run_sync(pg)
 
     assert result["load"]["rows_upserted"] == EXPECTED_ROWS
-    assert _count("charges") == EXPECTED_ROWS
+    assert _count("fake_charges") == EXPECTED_ROWS
     # Staging is transient: it holds in-flight rows, never the record of truth.
     assert _count(staging_table(pg)) == 0
     assert read_watermark(pg) == NOW - timedelta(seconds=300)
 
 
 def test_interrupted_run_reaches_the_same_row_count(pg, monkeypatch):
-    """Acceptance criterion: kill a run mid-flight, re-trigger, same final count."""
+    """Acceptance criterion: kill a slice mid-flight, retry, same final count."""
     monkeypatch.setenv("FAKE_FAIL_ON_PAGE", "3")
     monkeypatch.setenv("FAKE_FAIL_ON_SLICE", "0")
 
@@ -117,7 +132,7 @@ def test_interrupted_run_reaches_the_same_row_count(pg, monkeypatch):
 
     # Identical to an uninterrupted run: the crash cost one page, not the window.
     assert load["rows_upserted"] == EXPECTED_ROWS
-    assert _count("charges") == EXPECTED_ROWS
+    assert _count("fake_charges") == EXPECTED_ROWS
 
 
 def test_a_new_run_clears_an_abandoned_runs_staging(pg, monkeypatch):
@@ -132,13 +147,18 @@ def test_a_new_run_clears_an_abandoned_runs_staging(pg, monkeypatch):
     # Slice 0 committed two pages before dying; slice 1 staged its whole window.
     assert _count(staging_table(pg)) == 2 * 25 + 120
 
+    # The top-level orchestrator records terminal failure and releases ownership
+    # after a child exhausts its retries.
+    fail_run(abandoned["run_id"])
     monkeypatch.delenv("FAKE_FAIL_ON_PAGE")
     result = run_sync(pg)
 
-    assert _count("charges") == EXPECTED_ROWS
+    assert _count("fake_charges") == EXPECTED_ROWS
     assert _count(staging_table(pg)) == 0
     with transaction() as cur:
-        cur.execute("select status from sync_run where run_id = %s", (abandoned["run_id"],))
+        cur.execute(
+            "select status from sync_run where run_id = %s", (abandoned["run_id"],)
+        )
         assert cur.fetchone()["status"] == "failed"
     assert result["load"]["rows_upserted"] == EXPECTED_ROWS
 
@@ -150,7 +170,7 @@ def test_running_twice_back_to_back_changes_nothing(pg):
     run_sync(pg)
 
     assert _charges() == first
-    assert _count("charges") == EXPECTED_ROWS
+    assert _count("fake_charges") == EXPECTED_ROWS
 
 
 def test_a_failed_load_leaves_the_watermark_unmoved(pg):
@@ -178,7 +198,7 @@ def test_a_failed_load_leaves_the_watermark_unmoved(pg):
     assert _count(staging_table(pg)) == EXPECTED_ROWS
     load_batch(pg, run["run_id"])
     advance_watermark(run["run_id"])
-    assert _count("charges") == EXPECTED_ROWS
+    assert _count("fake_charges") == EXPECTED_ROWS
 
 
 def test_a_later_run_advances_the_watermark_forward(pg):
@@ -193,7 +213,9 @@ def test_a_later_run_advances_the_watermark_forward(pg):
     # The second run only had to cover from the first watermark forward, so it
     # re-fetched the 300s overlap and nothing more.
     with transaction() as cur:
-        cur.execute("select window_start, window_end from sync_run order by created_at desc limit 1")
+        cur.execute(
+            "select window_start, window_end from sync_run order by created_at desc limit 1"
+        )
         window = cur.fetchone()
     assert window["window_start"] == first_watermark
     assert window["window_end"] == later
@@ -207,3 +229,40 @@ def test_an_empty_window_is_not_a_failure(pg):
     run = open_run(pg, now=NOW - timedelta(minutes=10))
 
     assert run["slice_indexes"] == []
+    assert run["status"] == "committed"
+    with transaction() as cur:
+        cur.execute("select status from sync_run where run_id = %s", (run["run_id"],))
+        assert cur.fetchone()["status"] == "committed"
+
+
+def test_a_second_active_run_is_rejected_without_deleting_the_first(pg):
+    first = open_run(pg, now=NOW)
+    fetch_slice(pg, first["run_id"], 0)
+    staged_before = _count(staging_table(pg))
+
+    with pytest.raises(ConcurrentRunError, match="already owned"):
+        open_run(pg, now=NOW + timedelta(minutes=1))
+
+    assert _count(staging_table(pg)) == staged_before
+    with transaction() as cur:
+        cur.execute("select status from sync_run where run_id = %s", (first["run_id"],))
+        assert cur.fetchone()["status"] == "running"
+
+
+def test_expired_owner_is_failed_and_its_staging_is_cleaned(pg):
+    first = open_run(pg, now=NOW)
+    fetch_slice(pg, first["run_id"], 0)
+    assert _count(staging_table(pg)) > 0
+    with transaction() as cur:
+        cur.execute(
+            "update sync_lease set expires_at = now() - interval '1 second' where run_id = %s",
+            (first["run_id"],),
+        )
+
+    second = open_run(pg, now=NOW + timedelta(minutes=1))
+
+    assert second["orphaned_rows_cleared"] > 0
+    assert _count(staging_table(pg)) == 0
+    with transaction() as cur:
+        cur.execute("select status from sync_run where run_id = %s", (first["run_id"],))
+        assert cur.fetchone()["status"] == "failed"
